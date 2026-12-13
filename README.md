@@ -19,14 +19,19 @@ Real asynchronous file operations with asyncio support.
 
 ## Native file lifecycle
 
-With caio's io_uring backend, `AIOFile` uses native `io_uring` operations for
-opening and closing owned files, reading their metadata (`await file.stat()`),
-and truncating them (`await file.truncate(size)`), as well as data reads,
-writes, and synchronization. caio selects this backend by default where io_uring
-is available, so `AIOFile(path)` and `async_open(path)` need no explicit context;
-passing a `caio.linux_uring_asyncio.AsyncioContext` selects it explicitly.
-`async_open` initializes its append position asynchronously in this mode. Other
-backends retain their existing executor-based lifecycle.
+With caio 0.12.11 or later, the io_uring backend can open and close files
+and read file metadata (`await file.stat()`) through io_uring. caio selects
+this backend by default when io_uring is available. You can also pass a
+`caio.linux_uring_asyncio.AsyncioContext` explicitly. In append mode,
+`async_open` gets the initial file position asynchronously.
+
+caio checks for `IORING_OP_FTRUNCATE` when it loads the backend. If the
+kernel confirms support, `await file.truncate(size)` uses io_uring.
+Otherwise, caio runs only `os.ftruncate` in the executor. Other file
+operations still use io_uring. caio does not retry failed operations.
+
+Older versions of caio and other backends use the executor to open,
+close, inspect, and truncate files.
 
 Native files own a raw descriptor. `AIOFile.from_fp` still borrows its descriptor
 and does not close the caller's file object. Close waits for descriptor cleanup
@@ -49,7 +54,7 @@ descriptor or closes it again during garbage collection.
 The native context also provides `stat`, `mkdir`, `unlink`, `rmdir`, `rename`,
 `link`, and `symlink`. These APIs require kernel support for their corresponding
 `io_uring` operations and propagate `OSError` rather than falling back to an
-executor. Native truncate requires Linux 6.9 or newer.
+executor.
 
 ## Limitations
 

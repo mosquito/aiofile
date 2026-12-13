@@ -147,13 +147,16 @@ async def test_binary_lifecycle_has_no_sync_io(
             assert await afp.write_bytes(b"native payload") == 14
             assert await afp.read_bytes() == b"native payload"
             assert (await afp.stat()).st_size == 14
-            await afp.truncate(6)
-            assert await afp.read_bytes() == b"native"
+            expected = b"native payload"
+            if native.module.FTRUNCATE_SUPPORTED:
+                await afp.truncate(6)
+                expected = b"native"
+                assert await afp.read_bytes() == expected
             await afp.fsync()
             await afp.fdsync()
         assert afp.closed
         await afp.close()
-    assert path.read_bytes() == b"native"
+    assert path.read_bytes() == expected
 
 
 async def test_text_append_wrapper_has_no_sync_io(
@@ -998,12 +1001,22 @@ async def test_default_context_propagates_io_uring_failure(
 
 
 async def test_default_io_uring_context_is_native(
-    native, uring_is_default, no_executor, tmp_path,
+    native, uring_is_default, tmp_path,
 ):
     path = tmp_path / "default.bin"
-    async with AIOFile(path, "w+b") as afp:
-        assert isinstance(get_default_context().context, native.Context)
-        assert await afp.write_bytes(b"native default") == 14
-        assert await afp.read_bytes() == b"native default"
-        await afp.truncate(6)
+    loop = asyncio.get_running_loop()
+    with mock.patch.object(
+        loop, "run_in_executor", wraps=loop.run_in_executor,
+    ) as executor:
+        async with AIOFile(path, "w+b") as afp:
+            assert isinstance(get_default_context().context, native.Context)
+            fd = afp.fileno()
+            assert await afp.write_bytes(b"native default") == 14
+            assert await afp.read_bytes() == b"native default"
+            await afp.truncate(6)
+            assert await afp.read_bytes() == b"native"
+    if native.module.FTRUNCATE_SUPPORTED:
+        executor.assert_not_called()
+    else:
+        executor.assert_called_once_with(None, os.ftruncate, fd, 6)
     assert path.read_bytes() == b"native"
