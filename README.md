@@ -17,13 +17,42 @@ Real asynchronous file operations with asyncio support.
 * `AIOFile` has no internal file pointer. Pass `offset` and `chunk_size` to each operation,
   or use the `Reader`/`Writer` helpers. For a file-like interface, use `async_open`.
 
+## File operations
+
+`AIOFile` uses caio 0.13 to open and close files, read file metadata
+(`await file.stat()`), and change the file size (`await file.truncate(size)`).
+In append mode, `async_open` gets the initial position from the open file.
+
+| Backend | How caio runs these operations |
+| --- | --- |
+| `linux_uring` | Uses io_uring. If the kernel does not confirm support for `IORING_OP_FTRUNCATE`, only `os.ftruncate` runs in the event loop executor. |
+| `linux_aio` | Uses the event loop executor. |
+| `thread_aio` and `python_aio` | Each backend uses its own thread pool. |
+
+Use `context=` to select a backend. The deprecated `executor=` argument
+has no effect. Custom contexts must implement `open`, `stat`, `truncate`,
+and `close_file` as specified by `caio.asyncio_base.AsyncioContextBase`.
+
+Use `async with` or `await file.close()` to release the file descriptor.
+`AIOFile.from_fp` borrows the descriptor. The caller must close the original
+file object.
+
+If you cancel a close operation during cleanup, `AIOFile` waits for cleanup
+to finish. If cleanup fails, the cancellation exception retains the error
+as its cause. An operation that started before cancellation can still
+change the file.
+
+If caio rejects a close request (`CloseError.fd_closed is False`), you can
+retry `await file.close()`. If the descriptor is closed or its status is
+unknown, `AIOFile` discards it. This prevents a second close from affecting
+another file that uses the same descriptor number.
+
 ## Limitations
 
-* The Linux native AIO and io_uring backends cannot open special files.
-  Asynchronous operations against special filesystems such as `/proc/` or `/sys/` are not
-  supported by the kernel — this is neither an aiofile nor a caio issue.
-  In such cases, switch to a thread-based implementation
-  (see the [Troubleshooting](#troubleshooting) section).
+* Use regular disk-backed files for predictable native file I/O. Special files
+  and filesystems may not support a particular native backend or operation;
+  unsupported operations raise an error. Select a thread-based context explicitly
+  when that is appropriate (see [Troubleshooting](#troubleshooting)).
 
 ## Code examples
 

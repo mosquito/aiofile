@@ -1,21 +1,23 @@
 import asyncio
+import errno
 import os
+import stat
+import warnings
 from collections import namedtuple
 from concurrent.futures import Executor
-from functools import partial, wraps
+from functools import wraps
 from os import strerror
 from pathlib import Path
 from typing import (
-    Any, Awaitable, BinaryIO, Callable, Dict, Generator, Optional, TextIO,
-    TypeVar, Union, cast,
+    Any, Awaitable, BinaryIO, Dict, Generator, Optional,
+    TextIO, Union,
 )
 from weakref import finalize
 
 import caio
+from caio.abstract import CloseError
 from caio.asyncio_base import AsyncioContextBase
 
-
-_T = TypeVar("_T")
 
 AIO_FILE_NOT_OPENED = -1
 AIO_FILE_CLOSED = -2
@@ -41,7 +43,8 @@ def parse_mode(mode: str) -> FileMode:    # noqa: C901
     .. _cpython fileio: https://bit.ly/2JY2cnp
     """
 
-    flags = os.O_RDONLY
+    # Keep byte offsets correct when Windows processes line endings.
+    flags = os.O_RDONLY | getattr(os, "O_BINARY", 0)
 
     rwa = False
     writable = False
@@ -91,8 +94,6 @@ def parse_mode(mode: str) -> FileMode:    # noqa: C901
 
         if m == "b":
             binary = True
-            if hasattr(os, "O_BINARY"):
-                flags |= os.O_BINARY
 
     if readable and writable:
         flags |= os.O_RDWR
@@ -114,12 +115,9 @@ def parse_mode(mode: str) -> FileMode:    # noqa: C901
 
 
 class AIOFile:
-    _file_obj: Optional[FileIOType]
-    _file_obj_owner: bool
+    _borrowed_file: Optional[FileIOType]
     _encoding: str
-    _executor: Optional[Executor]
     mode: FileMode
-    __open_result: "Optional[asyncio.Future[FileIOType]]"
 
     def __init__(
         self, filename: Union[str, Path],
@@ -128,34 +126,32 @@ class AIOFile:
         executor: Optional[Executor] = None,
     ):
         self.__context = context or get_default_context()
-        self.__open_result = None
+        if executor is not None:
+            warnings.warn(
+                "caio manages file operations. The executor argument has "
+                "no effect. Use context instead.",
+                DeprecationWarning, stacklevel=2,
+            )
+        self._fd: Optional[int] = None
+        self._ready = False
+        self._finalizer: Optional[finalize] = None
+        self._closed = False
+        self._lock = asyncio.Lock()
 
         self._fname = str(filename)
         self._open_mode = mode
 
         self.mode = parse_mode(mode)
 
-        self._file_obj = None
-        self._file_obj_owner = True
+        self._borrowed_file = None
         self._encoding = encoding
-        self._executor = executor
-        self._clone_lock = asyncio.Lock()
         self._clones = 0
 
     @classmethod
     def from_fp(cls, fp: FileIOType, **kwargs: Any) -> "AIOFile":
         afp = cls(fp.name, fp.mode, **kwargs)
-        afp._file_obj = fp
-        afp._open_mode = fp.mode
-        afp._file_obj_owner = False
+        afp._borrowed_file = fp
         return afp
-
-    def _run_in_thread(
-            self, func: "Callable[..., _T]", *args: Any, **kwargs: Any,
-    ) -> "asyncio.Future[_T]":
-        return self.__context.loop.run_in_executor(
-            self._executor, partial(func, *args, **kwargs),
-        )
 
     @property
     def name(self) -> str:
@@ -171,25 +167,53 @@ class AIOFile:
 
     @property
     def closed(self) -> bool:
-        return self._file_obj is None or self._file_obj.closed
+        if self._borrowed_file is not None:
+            return self._borrowed_file.closed
+        return self._fd is None
 
     async def open(self) -> Optional[int]:
-        if self._file_obj is not None:
-            if self._file_obj.closed:
+        if self._borrowed_file is not None:
+            if self._borrowed_file.closed:
                 raise asyncio.InvalidStateError("AIOFile closed")
             return None
 
-        if self.__open_result is None:
-            self.__open_result = cast(
-                "asyncio.Future[FileIOType]",
-                self._run_in_thread(open, self._fname, self._open_mode),
-            )
-            self._file_obj = await self.__open_result
-            self.__open_result = None
-            return self._file_obj.fileno()
-
-        await self.__open_result
-        return None
+        async with self._lock:
+            if self._closed:
+                raise asyncio.InvalidStateError("AIOFile closed")
+            if self._fd is not None:
+                if self._ready:
+                    return None
+                # Retry cleanup if caio rejected the previous close request.
+                await self._complete_cleanup(
+                    self._cleanup_failed_open(self._fd),
+                )
+            mode = self._open_mode
+            if (
+                any(char not in "axrwbt+" for char in mode)
+                or sum(mode.count(char) for char in "axrw") != 1
+                or mode.count("b") + mode.count("t") > 1
+            ):
+                raise ValueError("invalid mode: %r" % mode)
+            fd = await self.__context.open(self._fname, self.mode.flags)
+            self._fd = fd
+            try:
+                self._finalizer = finalize(self, os.close, fd)
+                result = await self.__context.stat(fd)
+                if stat.S_ISDIR(result.st_mode):
+                    raise IsADirectoryError(
+                        errno.EISDIR, strerror(errno.EISDIR), self._fname,
+                    )
+            except BaseException as error:
+                await self._complete_cleanup(
+                    self._cleanup_failed_open(fd),
+                    cancellation=(
+                        error if isinstance(error, asyncio.CancelledError)
+                        else None
+                    ),
+                )
+                raise
+            self._ready = True
+            return fd
 
     def __repr__(self) -> str:
         return "<AIOFile: %r>" % self._fname
@@ -197,32 +221,78 @@ class AIOFile:
     async def clone(self) -> "AIOFile":
         """Returns self with a ref-count bump; close() is deferred until all
         clones are released."""
-        async with self._clone_lock:
+        async with self._lock:
             self._clones += 1
             return self
 
-    async def close(self) -> None:
-        if (
-            self._file_obj is None
-            or not self._file_obj_owner
-            or self._file_obj.closed
-        ):
-            return
+    async def _cleanup_failed_open(self, fd: int) -> None:
+        await self._close_fd(fd)
+        self._closed = False
 
-        async with self._clone_lock:
+    async def _complete_cleanup(
+        self, operation: Awaitable[None], *,
+        cancellation: asyncio.CancelledError | None = None,
+    ) -> None:
+        try:
+            cleanup = asyncio.ensure_future(operation, loop=self.loop)
+            while not cleanup.done():
+                try:
+                    await asyncio.shield(cleanup)
+                except asyncio.CancelledError as exc:
+                    if cancellation is None:
+                        cancellation = exc
+            cleanup.result()
+        except BaseException as error:
+            if cancellation is not None:
+                raise cancellation from error
+            raise
+        if cancellation is not None:
+            raise cancellation
+
+    def _release_ownership(self) -> None:
+        finalizer = self._finalizer
+        self._finalizer = None
+        self._fd = None
+        self._ready = False
+        self._closed = True
+        if finalizer is not None:
+            finalizer.detach()
+
+    async def _close_fd(self, fd: int) -> None:
+        try:
+            if self.mode.writable:
+                await self.__context.fdsync(fd)
+        finally:
+            # Keep the descriptor only if caio rejected the close request.
+            release = True
+            try:
+                await self.__context.close_file(fd)
+            except CloseError as error:
+                release = error.fd_closed is not False
+                raise
+            finally:
+                if release:
+                    self._release_ownership()
+
+    async def close(self) -> None:
+        async with self._lock:
+            if self._fd is None:
+                return
             if self._clones > 0:
                 self._clones -= 1
                 return
-
-        if self.mode.writable:
-            await self.fdsync()
-
-        await self._run_in_thread(self._file_obj.close)
+            await self._complete_cleanup(self._close_fd(self._fd))
 
     def fileno(self) -> int:
-        if self._file_obj is None:
+        if self._fd is not None:
+            if not self._ready:
+                raise asyncio.InvalidStateError(
+                    "File open did not complete",
+                )
+            return self._fd
+        if self._borrowed_file is None:
             raise asyncio.InvalidStateError("AIOFile closed")
-        return self._file_obj.fileno()
+        return self._borrowed_file.fileno()
 
     def __await__(self) -> Generator[None, Any, "AIOFile"]:
         yield from self.open().__await__()
@@ -244,14 +314,12 @@ class AIOFile:
             raise ValueError("Unsupported value %d for size" % size)
 
         if size == -1:
-            size = (
-                await self._run_in_thread(
-                    os.stat,
-                    self.fileno(),
-                )
-            ).st_size
+            size = (await self.stat()).st_size
 
         return await self.__context.read(size, self.fileno(), offset)
+
+    async def stat(self) -> os.stat_result:
+        return await self.__context.stat(self.fileno())
 
     async def write(self, data: Union[str, bytes], offset: int = 0) -> int:
         if self.mode.binary:
@@ -315,10 +383,8 @@ class AIOFile:
     async def fdsync(self) -> None:
         return await self.__context.fdsync(self.fileno())
 
-    def truncate(self, length: int = 0) -> Awaitable[None]:
-        return self._run_in_thread(
-            os.ftruncate, self.fileno(), length,
-        )
+    async def truncate(self, length: int = 0) -> None:
+        await self.__context.truncate(self.fileno(), length)
 
 
 # Keyed by id(loop) so the keys themselves do not retain event loops. Values
