@@ -17,44 +17,35 @@ Real asynchronous file operations with asyncio support.
 * `AIOFile` has no internal file pointer. Pass `offset` and `chunk_size` to each operation,
   or use the `Reader`/`Writer` helpers. For a file-like interface, use `async_open`.
 
-## Native file lifecycle
+## File operations
 
-With caio 0.12.11 or later, the io_uring backend can open and close files
-and read file metadata (`await file.stat()`) through io_uring. caio selects
-this backend by default when io_uring is available. You can also pass a
-`caio.linux_uring_asyncio.AsyncioContext` explicitly. In append mode,
-`async_open` gets the initial file position asynchronously.
+`AIOFile` uses caio 0.13 to open and close files, read file metadata
+(`await file.stat()`), and change the file size (`await file.truncate(size)`).
+In append mode, `async_open` gets the initial position from the open file.
 
-caio checks for `IORING_OP_FTRUNCATE` when it loads the backend. If the
-kernel confirms support, `await file.truncate(size)` uses io_uring.
-Otherwise, caio runs only `os.ftruncate` in the executor. Other file
-operations still use io_uring. caio does not retry failed operations.
+| Backend | How caio runs these operations |
+| --- | --- |
+| `linux_uring` | Uses io_uring. If the kernel does not confirm support for `IORING_OP_FTRUNCATE`, only `os.ftruncate` runs in the event loop executor. |
+| `linux_aio` | Uses the event loop executor. |
+| `thread_aio` and `python_aio` | Each backend uses its own thread pool. |
 
-Older versions of caio and other backends use the executor to open,
-close, inspect, and truncate files.
+Use `context=` to select a backend. The deprecated `executor=` argument
+has no effect. Custom contexts must implement `open`, `stat`, `truncate`,
+and `close_file` as specified by `caio.asyncio_base.AsyncioContextBase`.
 
-Native files own a raw descriptor. `AIOFile.from_fp` still borrows its descriptor
-and does not close the caller's file object. Close waits for descriptor cleanup
-before propagating cancellation. If cleanup also fails, cancellation is propagated
-with the cleanup failure retained as its exception cause. An interrupted open
-releases any descriptor it acquired. Cancellation is not rollback: a submitted filesystem operation may
-complete before cancellation is reported. Implicit garbage collection uses a
-synchronous descriptor close as a last-resort cleanup; use the asynchronous
-context manager or `await file.close()` for the native lifecycle.
+Use `async with` or `await file.close()` to release the file descriptor.
+`AIOFile.from_fp` borrows the descriptor. The caller must close the original
+file object.
 
-`AIOFile` submits its own `Operation.close(fd)` and reads the operation's
-`fd_closed` attribute. The descriptor disposition remains available even if constructing `CloseError`
-or final bookkeeping raises `MemoryError`. Under the version-1 native file
-contract, a known unsubmitted close has `fd_closed=False` and leaves ownership
-intact. `True` confirms a successful close completion; `None` means release
-cannot be proven. For `True` or `None`, `AIOFile` relinquishes ownership before
-propagating any exception. It never retries a potentially reused numeric
-descriptor or closes it again during garbage collection.
+If you cancel a close operation during cleanup, `AIOFile` waits for cleanup
+to finish. If cleanup fails, the cancellation exception retains the error
+as its cause. An operation that started before cancellation can still
+change the file.
 
-The native context also provides `stat`, `mkdir`, `unlink`, `rmdir`, `rename`,
-`link`, and `symlink`. These APIs require kernel support for their corresponding
-`io_uring` operations and propagate `OSError` rather than falling back to an
-executor.
+If caio rejects a close request (`CloseError.fd_closed is False`), you can
+retry `await file.close()`. If the descriptor is closed or its status is
+unknown, `AIOFile` discards it. This prevents a second close from affecting
+another file that uses the same descriptor number.
 
 ## Limitations
 

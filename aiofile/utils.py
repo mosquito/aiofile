@@ -1,7 +1,6 @@
 import asyncio
 import collections.abc
 import io
-import os
 from abc import ABC, abstractmethod
 from pathlib import Path
 from types import MappingProxyType
@@ -164,12 +163,6 @@ class FileIOWrapperBase(ABC):
         self._lock = asyncio.Lock()
         self.file = afp
         self._append_offset_initialized = not self.file.mode.appending
-        if self.file.mode.appending and self.file._file_context is None:
-            try:
-                self._offset = os.stat(afp.name).st_size
-            except FileNotFoundError:
-                self._offset = 0
-            self._append_offset_initialized = True
 
     async def _initialize_append_offset(self) -> None:
         if not self._append_offset_initialized:

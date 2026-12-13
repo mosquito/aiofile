@@ -1,25 +1,19 @@
-"""Native file lifecycle through caio's io_uring AsyncioContext.
-
-These tests need a caio whose io_uring AsyncioContext implements the
-native file operations contract (FILE_OPERATIONS_VERSION == 1). They are
-skipped when io_uring is unavailable or caio is too old.
-"""
+"""Check file operations on each caio backend."""
 
 import asyncio
 import builtins
 import errno
 import gc
-import importlib
 import os
 import traceback
 import weakref
 from contextlib import ExitStack, contextmanager
 from pathlib import Path
-from types import SimpleNamespace
 from unittest import mock
 
 import caio
 import pytest
+from caio.abstract import CloseError
 from caio.python_aio_asyncio import AsyncioContext as PythonContext
 
 from aiofile import AIOFile, aio as aio_module, async_open, clone
@@ -28,29 +22,16 @@ from aiofile.aio import get_default_context
 
 @pytest.fixture
 def native():
-    # caio sets caio.linux_uring_asyncio to None when the backend is
-    # missing, so import the submodule itself to get an ImportError.
-    try:
-        linux_uring_asyncio = importlib.import_module(
-            "caio.linux_uring_asyncio",
-        )
-    except ImportError as exc:
-        pytest.skip(f"caio io_uring backend is unavailable: {exc}")
-    if getattr(linux_uring_asyncio.AsyncioContext,
-               "FILE_OPERATIONS_VERSION", None) != 1:
-        pytest.skip("caio lacks native io_uring file operations")
-    return SimpleNamespace(
-        module=linux_uring_asyncio,
-        AsyncioContext=linux_uring_asyncio.AsyncioContext,
-        Operation=linux_uring_asyncio.Operation,
-        Context=linux_uring_asyncio.Context,
-        # getattr: older caio releases and their stubs lack CloseError.
-        CloseError=getattr(linux_uring_asyncio, "CloseError"),
-    )
+    return pytest.importorskip("caio.linux_uring_asyncio")
 
 
 @pytest.fixture
-async def context(native):
+async def context(aio_context):
+    return aio_context or get_default_context()
+
+
+@pytest.fixture
+async def uring_context(native):
     async with native.AsyncioContext(sqpoll=False) as ctx:
         yield ctx
 
@@ -89,18 +70,6 @@ def reject_workload_io(root):
         yield
 
 
-def patch_close(context, replacement):
-    """Route close operations through replacement(op, real_submit)."""
-    original = context.submit
-
-    async def submit(op):
-        if getattr(op, "closes_file", False):
-            return await replacement(op, original)
-        return await original(op)
-
-    return mock.patch.object(context, "submit", side_effect=submit)
-
-
 def assert_closed(fd):
     with pytest.raises(OSError) as caught:
         os.fstat(fd)
@@ -108,10 +77,21 @@ def assert_closed(fd):
 
 
 def reopen_same_fd(path, fd):
-    """Open path again; Linux hands out the lowest free descriptor."""
-    replacement = os.open(path, os.O_RDONLY)
-    assert replacement == fd
-    return replacement
+    """Keep lower descriptors open until the system reuses fd."""
+    with ExitStack() as stack:
+        while True:
+            replacement = os.open(path, os.O_RDONLY)
+            if replacement == fd:
+                return replacement
+            stack.callback(os.close, replacement)
+            assert replacement < fd
+
+
+async def test_executor_argument_is_deprecated(tmp_path):
+    with pytest.warns(DeprecationWarning, match="executor"):
+        afp = AIOFile(tmp_path / "file", "wb", executor=mock.Mock())
+    async with afp:
+        assert await afp.write_bytes(b"data") == 4
 
 
 async def test_stat_and_truncate(aio_file_maker, tmp_path):
@@ -126,6 +106,14 @@ async def test_stat_and_truncate(aio_file_maker, tmp_path):
     assert path.read_bytes() == b"0123"
 
 
+async def test_text_offsets_use_bytes(aio_file_maker, tmp_path):
+    path = tmp_path / "lines.txt"
+    async with aio_file_maker(path, "w+") as afp:
+        await afp.write("a\nb")
+        assert await afp.read(offset=2) == "b"
+    assert path.read_bytes() == b"a\nb"
+
+
 async def test_append_starts_at_end_of_file(async_open, tmp_path):
     path = tmp_path / "append.txt"
     path.write_text("original")
@@ -136,11 +124,11 @@ async def test_append_starts_at_end_of_file(async_open, tmp_path):
 
 
 async def test_binary_lifecycle_has_no_sync_io(
-    native, context, no_executor, tmp_path,
+    native, uring_context, no_executor, tmp_path,
 ):
     path = tmp_path / "native.bin"
     with reject_workload_io(tmp_path):
-        afp = AIOFile(path, "w+b", context=context)
+        afp = AIOFile(path, "w+b", context=uring_context)
         assert afp.closed
         async with afp:
             assert not afp.closed
@@ -148,7 +136,7 @@ async def test_binary_lifecycle_has_no_sync_io(
             assert await afp.read_bytes() == b"native payload"
             assert (await afp.stat()).st_size == 14
             expected = b"native payload"
-            if native.module.FTRUNCATE_SUPPORTED:
+            if native.FTRUNCATE_SUPPORTED:
                 await afp.truncate(6)
                 expected = b"native"
                 assert await afp.read_bytes() == expected
@@ -160,16 +148,16 @@ async def test_binary_lifecycle_has_no_sync_io(
 
 
 async def test_text_append_wrapper_has_no_sync_io(
-    native, context, no_executor, tmp_path,
+    uring_context, no_executor, tmp_path,
 ):
     path = tmp_path / "unicode.txt"
     path.write_text("héllo", encoding="utf-8")
     with reject_workload_io(tmp_path):
-        async with async_open(path, "a", context=context) as afp:
+        async with async_open(path, "a", context=uring_context) as afp:
             assert afp.tell() == 6
             assert await afp.write(" world") == 6
             assert afp.tell() == 12
-        afp = await async_open(path, "r", context=context)
+        afp = await async_open(path, "r", context=uring_context)
         try:
             assert await afp.read() == "héllo world"
         finally:
@@ -177,7 +165,7 @@ async def test_text_append_wrapper_has_no_sync_io(
     assert path.read_text(encoding="utf-8") == "héllo world"
 
 
-async def test_borrowed_descriptor_is_not_closed(native, context, tmp_path):
+async def test_borrowed_descriptor_is_not_closed(context, tmp_path):
     with open(tmp_path / "borrowed", "w+b") as raw:
         afp = AIOFile.from_fp(raw, context=context)
         await afp.open()
@@ -189,7 +177,7 @@ async def test_borrowed_descriptor_is_not_closed(native, context, tmp_path):
 
 
 async def test_borrowed_append_reads_from_eof_unless_seeked(
-    native, context, tmp_path,
+    context, tmp_path,
 ):
     with open(tmp_path / "borrowed", "a+b") as raw:
         raw.write(b"existing\n")
@@ -205,7 +193,7 @@ async def test_borrowed_append_reads_from_eof_unless_seeked(
 
 
 async def test_repeated_close_spares_reused_descriptor(
-    native, context, tmp_path,
+    context, tmp_path,
 ):
     path = tmp_path / "closed.bin"
     afp = AIOFile(path, "w+b", context=context)
@@ -223,7 +211,7 @@ async def test_repeated_close_spares_reused_descriptor(
 
 
 async def test_concurrent_open_and_close_are_idempotent(
-    native, context, tmp_path,
+    context, tmp_path,
 ):
     afp = AIOFile(tmp_path / "shared.bin", "w+b", context=context)
     results = await asyncio.gather(afp.open(), afp.open())
@@ -232,7 +220,7 @@ async def test_concurrent_open_and_close_are_idempotent(
     assert afp.closed
 
 
-async def test_clone_keeps_source_descriptor_alive(native, context, tmp_path):
+async def test_clone_keeps_source_descriptor_alive(context, tmp_path):
     afp = await async_open(tmp_path / "cloned.bin", "w+b", context=context)
     cloned = await clone(afp)
     await afp.close()
@@ -245,7 +233,7 @@ async def test_clone_keeps_source_descriptor_alive(native, context, tmp_path):
 
 
 async def test_open_error_has_filename_and_allows_retry(
-    native, context, tmp_path,
+    context, tmp_path,
 ):
     path = tmp_path / "missing.bin"
     afp = AIOFile(path, "rb", context=context)
@@ -259,7 +247,7 @@ async def test_open_error_has_filename_and_allows_retry(
 
 
 @pytest.mark.parametrize("mode", ["wbq", "bb", "wbb", "wbt"])
-async def test_open_rejects_invalid_modes(native, context, tmp_path, mode):
+async def test_open_rejects_invalid_modes(context, tmp_path, mode):
     afp = AIOFile(tmp_path / "invalid", mode, context=context)
     with pytest.raises(ValueError):
         await afp.open()
@@ -267,90 +255,66 @@ async def test_open_rejects_invalid_modes(native, context, tmp_path, mode):
 
 
 async def test_open_rejects_directory_without_leaking(
-    native, context, tmp_path,
+    context, tmp_path,
 ):
     afp = AIOFile(tmp_path, "rb", context=context)
-    with pytest.raises(IsADirectoryError) as caught:
+    error = PermissionError if os.name == "nt" else IsADirectoryError
+    with pytest.raises(error) as caught:
         await afp.open()
     assert caught.value.filename == str(tmp_path)
     assert afp.closed
 
 
-async def test_cancelled_open_owns_no_descriptor(native, tmp_path):
-    async with native.AsyncioContext(sqpoll=False, max_requests=1) as ctx:
-        await ctx.semaphore.acquire()
-        afp = AIOFile(tmp_path / "cancelled", "w+b", context=ctx)
-        started = asyncio.Event()
-        original_open = ctx.open
+async def test_cancelled_open_owns_no_descriptor(context, tmp_path):
+    afp = AIOFile(tmp_path / "cancelled", "w+b", context=context)
+    started = asyncio.Event()
 
-        async def observed_open(path, flags, mode=0o666):
-            started.set()
-            return await original_open(path, flags, mode)
+    async def blocked_open(path, flags):
+        started.set()
+        await asyncio.Event().wait()
 
-        with mock.patch.object(ctx, "open", side_effect=observed_open):
-            task = asyncio.ensure_future(afp.open())
-            await started.wait()
-            task.cancel()
-            with pytest.raises(asyncio.CancelledError):
-                await task
-        ctx.semaphore.release()
-        assert afp.closed
-        async with afp:
-            assert await afp.write_bytes(b"retry") == 5
+    with mock.patch.object(context, "open", side_effect=blocked_open):
+        task = asyncio.create_task(afp.open())
+        await started.wait()
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+    assert afp.closed
+    async with afp:
+        assert await afp.write_bytes(b"retry") == 5
 
 
 async def test_cancelled_close_settles_before_releasing_ownership(
-    native, tmp_path,
+    context, tmp_path,
 ):
-    async with native.AsyncioContext(sqpoll=False, max_requests=1) as ctx:
-        afp = AIOFile(tmp_path / "cancelled-close", "w+b", context=ctx)
-        await afp.open()
-        fd = afp.fileno()
-        await ctx.semaphore.acquire()
+    afp = AIOFile(tmp_path / "cancelled-close", "w+b", context=context)
+    await afp.open()
+    fd = afp.fileno()
+    syncing = asyncio.Event()
+    release = asyncio.Event()
 
-        syncing = asyncio.Event()
-        original_fdsync = ctx.fdsync
+    async def blocked_fdsync(fd):
+        syncing.set()
+        await release.wait()
 
-        async def observed_fdsync(value):
-            syncing.set()
-            return await original_fdsync(value)
-
-        # Each cancellation makes the cleanup loop shield the close again.
-        first_retry = asyncio.Event()
-        second_retry = asyncio.Event()
-        original_shield = asyncio.shield
-        calls = 0
-
-        def observed_shield(future):
-            nonlocal calls
-            calls += 1
-            if calls == 2:
-                first_retry.set()
-            elif calls == 3:
-                second_retry.set()
-            return original_shield(future)
-
-        with mock.patch.object(
-            ctx, "fdsync", side_effect=observed_fdsync,
-        ), mock.patch("asyncio.shield", side_effect=observed_shield):
-            task = asyncio.ensure_future(afp.close())
-            await syncing.wait()
+    with mock.patch.object(context, "fdsync", side_effect=blocked_fdsync):
+        task = asyncio.create_task(afp.close())
+        await syncing.wait()
+        for _ in range(2):
             task.cancel()
-            await first_retry.wait()
-            task.cancel()
-            await second_retry.wait()
+            await asyncio.sleep(0)
             assert not task.done()
             assert not afp.closed
-            ctx.semaphore.release()
-            with pytest.raises(asyncio.CancelledError):
-                await task
-        assert afp.closed
-        assert_closed(fd)
+        release.set()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+    assert afp.closed
+    assert_closed(fd)
 
 
 @pytest.mark.parametrize("released", [False, True])
 async def test_cancellation_keeps_cleanup_error_as_cause(
-    native, context, tmp_path, released,
+    context, tmp_path, released,
 ):
     afp = AIOFile(tmp_path / "cancel-error", "w+b", context=context)
     await afp.open()
@@ -358,16 +322,18 @@ async def test_cancellation_keeps_cleanup_error_as_cause(
     started = asyncio.Event()
     release = asyncio.Event()
 
-    async def failed_close(op, submit):
+    close_file = context.close_file
+
+    async def failed_close(fd):
         started.set()
         await release.wait()
         if released:
-            await submit(op)
-        raise native.CloseError(
+            await close_file(fd)
+        raise CloseError(
             OSError(errno.EIO, "cleanup failed"), fd_closed=released,
         )
 
-    with patch_close(context, failed_close):
+    with mock.patch.object(context, "close_file", side_effect=failed_close):
         task = asyncio.ensure_future(afp.close())
         await started.wait()
         task.cancel()
@@ -375,7 +341,7 @@ async def test_cancellation_keeps_cleanup_error_as_cause(
         with pytest.raises(asyncio.CancelledError) as cancelled:
             await task
     assert task.cancelled()
-    assert isinstance(cancelled.value.__cause__, native.CloseError)
+    assert isinstance(cancelled.value.__cause__, CloseError)
     assert afp.closed == released
     if released:
         assert_closed(fd)
@@ -384,7 +350,7 @@ async def test_cancellation_keeps_cleanup_error_as_cause(
         await afp.close()
 
 
-async def test_sync_failure_still_closes_descriptor(native, context, tmp_path):
+async def test_sync_failure_still_closes_descriptor(context, tmp_path):
     afp = AIOFile(tmp_path / "sync-failure", "w+b", context=context)
     await afp.open()
     fd = afp.fileno()
@@ -398,7 +364,7 @@ async def test_sync_failure_still_closes_descriptor(native, context, tmp_path):
 
 
 async def test_cancelled_stat_during_open_releases_descriptor(
-    native, context, tmp_path,
+    context, tmp_path,
 ):
     afp = AIOFile(tmp_path / "cancelled-stat", "w+b", context=context)
     started = asyncio.Event()
@@ -424,7 +390,7 @@ async def test_cancelled_stat_during_open_releases_descriptor(
 
 
 async def test_finalizer_registration_failure_closes_descriptor(
-    native, context, tmp_path,
+    context, tmp_path,
 ):
     afp = AIOFile(tmp_path / "registration-failure", "w+b", context=context)
     descriptors = []
@@ -450,13 +416,13 @@ async def test_finalizer_registration_failure_closes_descriptor(
 
 
 async def test_finalizer_detach_failure_releases_ownership(
-    native, context, tmp_path,
+    context, tmp_path,
 ):
     path = tmp_path / "detach-failure"
     afp = AIOFile(path, "w+b", context=context)
     await afp.open()
     fd = afp.fileno()
-    finalizer = afp._native_finalizer
+    finalizer = afp._finalizer
     assert finalizer is not None
     original_detach = weakref.finalize.detach
     failure = MemoryError("finalizer detach failed")
@@ -475,7 +441,7 @@ async def test_finalizer_detach_failure_releases_ownership(
             await afp.close()
     assert caught.value is failure
     assert afp.closed
-    assert afp._native_finalizer is None
+    assert afp._finalizer is None
     assert not finalizer.alive
 
     replacement = reopen_same_fd(path, fd)
@@ -491,7 +457,7 @@ async def test_finalizer_detach_failure_releases_ownership(
 @pytest.mark.parametrize("released", [False, True])
 @pytest.mark.parametrize("append", [False, True])
 async def test_cancelled_initial_stat_keeps_cleanup_failure(
-    native, context, tmp_path, append, released,
+    context, tmp_path, append, released,
 ):
     stream = async_open(tmp_path / "stat-cancel", "a+b", context=context)
     afp = stream.file
@@ -501,7 +467,7 @@ async def test_cancelled_initial_stat_keeps_cleanup_failure(
     descriptors = []
     original_stat = context.stat
     calls = 0
-    failure = native.CloseError(
+    failure = CloseError(
         OSError(errno.EIO, "failed cleanup"), fd_closed=released,
     )
 
@@ -519,9 +485,11 @@ async def test_cancelled_initial_stat_keeps_cleanup_failure(
                 raise
         return await original_stat(fd)
 
-    async def failed_close(op, submit):
+    close_file = context.close_file
+
+    async def failed_close(fd):
         if released:
-            await submit(op)
+            await close_file(fd)
         raise failure
 
     async def open_file():
@@ -532,7 +500,7 @@ async def test_cancelled_initial_stat_keeps_cleanup_failure(
 
     with mock.patch.object(
         context, "stat", side_effect=held_stat,
-    ), patch_close(context, failed_close):
+    ), mock.patch.object(context, "close_file", side_effect=failed_close):
         task = asyncio.ensure_future(open_file())
         await started.wait()
         task.cancel("initial stat cancelled")
@@ -550,7 +518,7 @@ async def test_cancelled_initial_stat_keeps_cleanup_failure(
         await afp.close()
 
 
-async def test_collected_file_releases_descriptor(native, context, tmp_path):
+async def test_collected_file_releases_descriptor(context, tmp_path):
     afp = AIOFile(tmp_path / "collected", "w+b", context=context)
     await afp.open()
     fd = afp.fileno()
@@ -562,7 +530,7 @@ async def test_collected_file_releases_descriptor(native, context, tmp_path):
 
 
 async def test_collected_file_keeps_descriptor_for_pending_truncate(
-    native, context, tmp_path,
+    context, tmp_path,
 ):
     path = tmp_path / "pending-truncate"
     afp = AIOFile(path, "w+b", context=context)
@@ -577,21 +545,23 @@ async def test_collected_file_keeps_descriptor_for_pending_truncate(
 
 
 async def test_released_close_error_does_not_retain_descriptor(
-    native, context, tmp_path,
+    context, tmp_path,
 ):
     path = tmp_path / "close-error"
     afp = AIOFile(path, "w+b", context=context)
     await afp.open()
     fd = afp.fileno()
 
-    async def released_close(op, submit):
-        await submit(op)
-        raise native.CloseError(
+    close_file = context.close_file
+
+    async def released_close(fd):
+        await close_file(fd)
+        raise CloseError(
             OSError(errno.EIO, "flush error"), fd_closed=True,
         )
 
-    with patch_close(context, released_close):
-        with pytest.raises(native.CloseError):
+    with mock.patch.object(context, "close_file", side_effect=released_close):
+        with pytest.raises(CloseError):
             await afp.close()
     assert afp.closed
 
@@ -605,153 +575,50 @@ async def test_released_close_error_does_not_retain_descriptor(
         os.close(replacement)
 
 
-async def test_memory_error_after_close_spares_reused_descriptor(
-    native, context, tmp_path,
+@pytest.mark.parametrize("failure", [
+    MemoryError("Cannot report the close result"),
+    CloseError(OSError(errno.EIO, "Unknown close result"), fd_closed=None),
+])
+async def test_unknown_close_result_spares_reused_descriptor(
+    context, tmp_path, failure,
 ):
-    path = tmp_path / "close-memory-error"
+    path = tmp_path / "unknown-close"
     afp = AIOFile(path, "w+b", context=context)
     await afp.open()
     fd = afp.fileno()
-    original_submit = context._submit_op
-    original_wait = context._wait_completion
-    closing = False
-    injected = False
+    close_file = context.close_file
 
-    def observed_submit(op, future):
-        nonlocal closing
-        original_submit(op, future)
-        closing = op.closes_file
-
-    async def after_completion(future):
-        nonlocal injected
-        result = await original_wait(future)
-        if closing and not injected:
-            injected = True
-            raise MemoryError("after native close completed")
-        return result
-
-    with mock.patch.object(
-        context, "_submit_op", side_effect=observed_submit,
-    ), mock.patch.object(
-        context, "_wait_completion", side_effect=after_completion,
-    ):
-        with pytest.raises(native.CloseError) as caught:
-            await afp.close()
-    assert caught.value.errno == errno.ENOMEM
-    assert isinstance(caught.value.__cause__, MemoryError)
-    assert afp.closed
-
-    replacement = reopen_same_fd(path, fd)
-    try:
-        await afp.close()
-        del afp
-        gc.collect()
-        assert os.fstat(replacement).st_size == 0
-    finally:
-        os.close(replacement)
-
-
-async def test_close_error_construction_failure_releases_ownership(
-    native, context, tmp_path,
-):
-    path = tmp_path / "close-error-construction"
-    path.write_bytes(b"owned")
-    afp = AIOFile(path, "rb", context=context)
-    await afp.open()
-    fd = afp.fileno()
-    finalizer = afp._native_finalizer
-    assert finalizer is not None
-    original_submit = context._submit_op
-    original_wait = context._wait_completion
-    closing = None
-    failure = MemoryError("CloseError construction failed after CLOSE CQE")
-
-    def observed_submit(op, future):
-        nonlocal closing
-        original_submit(op, future)
-        if op.closes_file:
-            closing = future
-
-    async def failed_after_close(future):
-        result = await original_wait(future)
-        if future is closing:
-            raise OSError(errno.EIO, "adapter failure after CLOSE")
-        return result
-
-    with mock.patch.object(
-        context, "_submit_op", side_effect=observed_submit,
-    ), mock.patch.object(
-        context, "_wait_completion", side_effect=failed_after_close,
-    ), mock.patch.object(native.module, "CloseError", side_effect=failure):
-        with pytest.raises(MemoryError) as caught:
-            await afp.close()
-    assert caught.value is failure
-    assert afp.closed
-    assert not finalizer.alive
-
-    replacement = reopen_same_fd(path, fd)
-    try:
-        await afp.close()
-        del afp
-        gc.collect()
-        assert os.fstat(replacement).st_size == 5
-    finally:
-        os.close(replacement)
-
-
-async def test_close_bookkeeping_failure_releases_ownership(
-    native, context, tmp_path,
-):
-    path = tmp_path / "close-finally-failure"
-    path.write_bytes(b"owned")
-    afp = AIOFile(path, "rb", context=context)
-    await afp.open()
-    fd = afp.fileno()
-    finalizer = afp._native_finalizer
-    assert finalizer is not None
-    original_release = context.semaphore.release
-    failure = MemoryError("CLOSE bookkeeping failed")
-
-    def failed_release():
-        original_release()
+    async def failed_close(fd):
+        await close_file(fd)
         raise failure
 
-    with mock.patch.object(
-        context.semaphore, "release", side_effect=failed_release,
-    ):
-        with pytest.raises(MemoryError) as caught:
+    with mock.patch.object(context, "close_file", side_effect=failed_close):
+        with pytest.raises(type(failure)) as caught:
             await afp.close()
     assert caught.value is failure
     assert afp.closed
-    assert not finalizer.alive
-
     replacement = reopen_same_fd(path, fd)
     try:
         await afp.close()
-        del afp
-        gc.collect()
-        assert os.fstat(replacement).st_size == 5
+        assert os.fstat(replacement).st_size == 0
     finally:
         os.close(replacement)
 
 
 @pytest.mark.parametrize("cleanup", ["retry", "gc"])
-async def test_close_operation_construction_failure_keeps_ownership(
-    native, context, tmp_path, cleanup,
+async def test_rejected_close_keeps_ownership(
+    context, tmp_path, cleanup,
 ):
     path = tmp_path / "close-construction-failure"
     path.write_bytes(b"owned")
     afp = AIOFile(path, "rb", context=context)
     await afp.open()
     fd = afp.fileno()
-    finalizer = afp._native_finalizer
+    finalizer = afp._finalizer
     assert finalizer is not None
-    failure = MemoryError("Operation.close allocation failed")
-    factory = mock.Mock(spec=native.Operation)
-    factory.close.side_effect = failure
-
-    with mock.patch.object(context, "OPERATION_CLASS", factory):
-        with pytest.raises(MemoryError) as caught:
+    failure = CloseError(MemoryError(), fd_closed=False)
+    with mock.patch.object(context, "close_file", side_effect=failure):
+        with pytest.raises(CloseError) as caught:
             await afp.close()
     assert caught.value is failure
     assert not afp.closed
@@ -773,7 +640,7 @@ async def test_close_operation_construction_failure_keeps_ownership(
 
 
 async def test_open_retries_rejected_cleanup_of_failed_open(
-    native, context, tmp_path,
+    context, tmp_path,
 ):
     path = tmp_path / "retry-rejected-cleanup"
     path.write_bytes(b"retry")
@@ -784,15 +651,17 @@ async def test_open_retries_rejected_cleanup_of_failed_open(
         descriptors.append(fd)
         raise OSError(errno.EIO, "injected stat failure")
 
-    async def rejected_close(op, submit):
-        raise native.CloseError(
+    async def rejected_close(fd):
+        raise CloseError(
             OSError(errno.EAGAIN, "not submitted"), fd_closed=False,
         )
 
     with mock.patch.object(
         context, "stat", side_effect=failed_stat,
-    ), patch_close(context, rejected_close):
-        with pytest.raises(native.CloseError):
+    ), mock.patch.object(
+        context, "close_file", side_effect=rejected_close,
+    ):
+        with pytest.raises(CloseError):
             await afp.open()
     assert not afp.closed
     assert os.fstat(descriptors[0]).st_size == 5
@@ -803,18 +672,18 @@ async def test_open_retries_rejected_cleanup_of_failed_open(
     assert_closed(descriptors[0])
 
 
-async def test_rejected_close_keeps_descriptor(native, context, tmp_path):
+async def test_rejected_close_keeps_descriptor(context, tmp_path):
     afp = AIOFile(tmp_path / "reject-close", "w+b", context=context)
     await afp.open()
     fd = afp.fileno()
 
-    async def rejected_close(op, submit):
-        raise native.CloseError(
+    async def rejected_close(fd):
+        raise CloseError(
             OSError(errno.EAGAIN, "not submitted"), fd_closed=False,
         )
 
-    with patch_close(context, rejected_close):
-        with pytest.raises(native.CloseError):
+    with mock.patch.object(context, "close_file", side_effect=rejected_close):
+        with pytest.raises(CloseError):
             await afp.close()
     assert not afp.closed
     assert os.fstat(fd).st_size == 0
@@ -823,7 +692,7 @@ async def test_rejected_close_keeps_descriptor(native, context, tmp_path):
 
 
 async def test_append_initialization_failure_closes_file(
-    native, context, tmp_path,
+    context, tmp_path,
 ):
     original_stat = context.stat
     descriptors = []
@@ -844,7 +713,7 @@ async def test_append_initialization_failure_closes_file(
 
 
 async def test_append_initialization_cancellation_closes_file(
-    native, context, tmp_path,
+    context, tmp_path,
 ):
     original_stat = context.stat
     started = asyncio.Event()
@@ -871,7 +740,7 @@ async def test_append_initialization_cancellation_closes_file(
 
 
 async def test_failed_open_cleanup_allows_retry_after_second_cancel(
-    native, context, tmp_path,
+    context, tmp_path,
 ):
     path = tmp_path / "retry-after-cleanup"
     path.write_bytes(b"retry")
@@ -886,14 +755,16 @@ async def test_failed_open_cleanup_allows_retry_after_second_cancel(
         await release_stat.wait()
         return os.fstat(fd)
 
-    async def blocked_close(op, submit):
+    close_file = context.close_file
+
+    async def blocked_close(fd):
         close_started.set()
         await release_close.wait()
-        return await submit(op)
+        return await close_file(fd)
 
     with mock.patch.object(
         context, "stat", side_effect=blocked_stat,
-    ), patch_close(context, blocked_close):
+    ), mock.patch.object(context, "close_file", side_effect=blocked_close):
         task = asyncio.ensure_future(afp.open())
         await stat_started.wait()
         task.cancel()
@@ -907,7 +778,7 @@ async def test_failed_open_cleanup_allows_retry_after_second_cancel(
         assert await afp.read_bytes() == b"retry"
 
 
-async def test_failed_append_clone_can_be_retried(native, context, tmp_path):
+async def test_failed_append_clone_can_be_retried(context, tmp_path):
     path = tmp_path / "retry-clone"
     path.write_bytes(b"old")
     afp = await async_open(path, "a+b", context=context)
@@ -928,7 +799,7 @@ async def test_failed_append_clone_can_be_retried(native, context, tmp_path):
 
 
 async def test_cancelled_append_clone_can_be_retried(
-    native, context, tmp_path,
+    context, tmp_path,
 ):
     path = tmp_path / "cancel-clone"
     path.write_bytes(b"old")
@@ -958,11 +829,11 @@ async def test_cancelled_append_clone_can_be_retried(
 
 
 async def test_data_io_does_not_use_an_executor(
-    native, context, no_executor, tmp_path,
+    native, uring_context, no_executor, tmp_path,
 ):
-    assert isinstance(context.context, native.Context)
+    assert isinstance(uring_context.context, native.Context)
     with open(tmp_path / "data", "w+b") as raw:
-        afp = AIOFile.from_fp(raw, context=context)
+        afp = AIOFile.from_fp(raw, context=uring_context)
         payload = b"native io_uring data I/O"
         assert await afp.write_bytes(payload) == len(payload)
         assert await afp.read_bytes(len(payload)) == payload
@@ -1015,7 +886,7 @@ async def test_default_io_uring_context_is_native(
             assert await afp.read_bytes() == b"native default"
             await afp.truncate(6)
             assert await afp.read_bytes() == b"native"
-    if native.module.FTRUNCATE_SUPPORTED:
+    if native.FTRUNCATE_SUPPORTED:
         executor.assert_not_called()
     else:
         executor.assert_called_once_with(None, os.ftruncate, fd, 6)

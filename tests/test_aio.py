@@ -7,7 +7,7 @@ from io import BytesIO
 from pathlib import Path
 from random import shuffle
 from typing import cast
-from unittest.mock import Mock, call
+from unittest.mock import AsyncMock, Mock, call, patch
 from uuid import uuid4
 
 import caio
@@ -20,11 +20,6 @@ from aiofile.utils import (
 )
 
 from .impl import split_by
-
-
-class CoroutineMock(Mock):
-    async def __call__(self, *args, **kwargs):
-        return super().__call__(*args, **kwargs)
 
 
 @pytest.fixture
@@ -387,24 +382,23 @@ async def test_write_read_nothing(aio_file_maker, temp_file, mode, data):
         assert await afp.read() == data
 
 
-async def test_partial_writes(temp_file):
-    ctx = Mock(caio.AbstractContext)
-    ctx.loop = asyncio.get_running_loop()
-    ctx.fdsync = CoroutineMock(return_value=None)
-    ctx.write = CoroutineMock(side_effect=asyncio.InvalidStateError)
+@pytest.fixture
+async def write():
+    with patch.object(caio.AsyncioContext, "write", AsyncMock()) as mock_write:
+        yield mock_write
 
-    async with AIOFile(temp_file, "w", context=ctx) as afp:
+
+async def test_partial_writes(temp_file, write):
+    async with AIOFile(temp_file, "w") as afp:
         # 1. writing first three bytes then last four
-        return_iter = iter((3, 4))
-        ctx.write.side_effect = lambda *_, **__: next(return_iter)
+        write.side_effect = (3, 4)
         await afp.write("aiofile", offset=0)
         # 2. then writing 12 bytes then one and the last 6.
-        return_iter = iter((12, 1, 6))
-        ctx.write.side_effect = lambda *_, **__: next(return_iter)
+        write.side_effect = (12, 1, 6)
         await afp.write("test_partial_writes", offset=8)
 
         # compare all chunks against expected
-        assert ctx.write.call_args_list == [
+        assert write.call_args_list == [
             # 1
             call(b"aiofile", afp.fileno(), 0),
             call(b"file", afp.fileno(), 3),
@@ -415,42 +409,30 @@ async def test_partial_writes(temp_file):
         ]
 
 
-async def test_write_returned_negative(temp_file):
-    ctx = Mock(caio.AbstractContext)
-    ctx.loop = asyncio.get_running_loop()
-    ctx.fdsync = CoroutineMock(return_value=None)
-    ctx.write = CoroutineMock(side_effect=asyncio.InvalidStateError)
-
-    async with AIOFile(temp_file, "w", context=ctx) as afp:
-        return_iter = iter((3, -27))
-        ctx.write.side_effect = lambda *_, **__: next(return_iter)
+async def test_write_returned_negative(temp_file, write):
+    async with AIOFile(temp_file, "w") as afp:
+        write.side_effect = (3, -27)
         with pytest.raises(OSError) as raises:
             await afp.write("aiofile")
         assert raises.value.errno == 27
         assert raises.value.filename == temp_file
 
-        ctx.write.reset_mock(side_effect=True)
-        ctx.write.return_value = -122
+        write.reset_mock(side_effect=True)
+        write.return_value = -122
         with pytest.raises(OSError) as raises:
             await afp.write("aiofile")
         assert raises.value.errno == 122
         assert raises.value.filename == temp_file
 
 
-async def test_write_returned_zero(temp_file):
-    ctx = Mock(caio.AbstractContext)
-    ctx.loop = asyncio.get_running_loop()
-    ctx.fdsync = CoroutineMock(return_value=None)
-    ctx.write = CoroutineMock(side_effect=asyncio.InvalidStateError)
-
-    async with AIOFile(temp_file, "w", context=ctx) as afp:
-        return_iter = iter((3, 0))
-        ctx.write.side_effect = lambda *_, **__: next(return_iter)
+async def test_write_returned_zero(temp_file, write):
+    async with AIOFile(temp_file, "w") as afp:
+        write.side_effect = (3, 0)
         with pytest.raises(RuntimeError, match="Write operation returned 0"):
             await afp.write("aiofile")
 
-        ctx.write.reset_mock(side_effect=True)
-        ctx.write.return_value = 0
+        write.reset_mock(side_effect=True)
+        write.return_value = 0
         with pytest.raises(RuntimeError, match="Write operation returned 0"):
             await afp.write("aiofile")
 
