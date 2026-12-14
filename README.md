@@ -6,27 +6,23 @@ Real asynchronous file operations with asyncio support.
 
 ## Features
 
-* Since version 2.0.0, uses [caio](https://pypi.org/project/caio), which provides multiple
-  async I/O backends:
-  * **Linux io_uring** — the modern, high-performance Linux kernel AIO interface.
-  * **Linux libaio** — the classic kernel AIO mechanism via [libaio](https://pagure.io/libaio).
-  * **Thread-based (C)** — a [threadpool](https://github.com/mbrossard/threadpool/)-backed
-    implementation for POSIX systems (macOS, Linux).
-  * **Pure Python** — a thread-based fallback for any platform.
-* The best available backend is chosen automatically based on system compatibility.
+* [caio](https://pypi.org/project/caio/) selects the available backend.
+  Linux uses io_uring or Linux AIO. Windows uses IOCP. macOS uses the
+  Rust thread pool. A Python thread pool is available on all platforms.
+* Free-threaded builds require Python 3.14 or later.
 * `AIOFile` has no internal file pointer. Pass `offset` and `chunk_size` to each operation,
   or use the `Reader`/`Writer` helpers. For a file-like interface, use `async_open`.
 
 ## File operations
 
-`AIOFile` uses caio 0.13 to open and close files, read file metadata
+`AIOFile` uses caio 1.0 to open and close files, read file metadata
 (`await file.stat()`), and change the file size (`await file.truncate(size)`).
 In append mode, `async_open` gets the initial position from the open file.
 
 | Backend | How caio runs these operations |
 | --- | --- |
 | `linux_uring` | Uses io_uring. If the kernel does not confirm support for `IORING_OP_FTRUNCATE`, only `os.ftruncate` runs in the event loop executor. |
-| `linux_aio` | Uses the event loop executor. |
+| `linux_aio` and `windows_iocp` | Uses the event loop executor. |
 | `thread_aio` and `python_aio` | Each backend uses its own thread pool. |
 
 Use `context=` to select a backend. The deprecated `executor=` argument
@@ -462,21 +458,18 @@ asyncio.run(main())
 
 ## Troubleshooting
 
-The caio Linux backends (io_uring and libaio) work well on modern kernels and filesystems.
-Problems are usually environment-specific and are not bugs. There are several ways to resolve them:
+On Windows, the native backends need a file that permits shared access.
+For an exclusive handle, use the Python backend.
 
-1. Upgrade the kernel.
-2. Use a compatible filesystem.
-3. Switch to a thread-based or pure-Python backend.
+To select a backend, use one of these methods.
 
-Since version 0.7.0, caio offers several ways to select the backend:
+1. Set `CAIO_IMPL` before you import aiofile.
 
-1. Set the `CAIO_IMPL` environment variable at runtime:
-
-    * `uring` — Linux io_uring (requires kernel ≥ 5.1)
-    * `linux` — Linux libaio
-    * `thread` — C-based thread pool implementation
-    * `python` — pure-Python thread-based fallback
+    * `uring` for Linux io_uring
+    * `linux` for Linux AIO
+    * `iocp` for Windows IOCP
+    * `thread` for the Rust thread pool
+    * `python` for the Python thread pool
 
 2. The `default_implementation` file located next to `__init__.py` in the caio installation
    directory. Useful for distribution package maintainers. The file may contain comments
