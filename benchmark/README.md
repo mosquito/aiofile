@@ -86,6 +86,28 @@ merged into `results/aiofile-bench-results.tsv` at the end (set
 `AIOFILE_BENCH_RESULTS` to change the output directory). Progress goes to
 stdout/stderr as each participant runs; nothing is buffered until the end.
 
+### Repeat the caio 1.0 measurements
+
+Use a directory on ext4 with space for a 16 MiB file. Run these commands
+from `benchmark/`. Use the CPython 3.14.10 and 3.14.7t executables for the
+two runs. Check the GIL state after import. Use a separate output directory
+for each interpreter.
+
+```sh
+for py in python3.14 python3.14t; do
+    export UV_PROJECT_ENVIRONMENT=".venv-$py"
+    export AIOFILE_BENCH_RESULTS="$PWD/results/$py"
+    uv sync --locked --python "$(command -v "$py")"
+    "$UV_PROJECT_ENVIRONMENT/bin/python" -c 'import caio, sys; print(caio.__version__, sys._is_gil_enabled())'
+    "$UV_PROJECT_ENVIRONMENT/bin/python" bench_runner.py --dir "$HOME" \
+        --block-sizes 256 4096 65536 --concurrency-levels 1 8 \
+        --ops 2000 --warmup-ops 100
+done
+```
+
+The stored reports and samples with the `-nogil` suffix use free-threaded
+Python. The other reports use Python with the GIL.
+
 ## Output
 
 One row per **sampled** op (about 10% of `--ops`, at least one per cell)
