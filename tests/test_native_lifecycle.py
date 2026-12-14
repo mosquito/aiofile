@@ -22,7 +22,9 @@ from aiofile.aio import get_default_context
 
 @pytest.fixture
 def native():
-    return pytest.importorskip("caio.linux_uring_asyncio")
+    if caio.linux_uring_asyncio is None:
+        pytest.skip("io_uring is unavailable")
+    return caio.linux_uring_asyncio
 
 
 @pytest.fixture
@@ -828,15 +830,17 @@ async def test_cancelled_append_clone_can_be_retried(
     assert afp.closed
 
 
-async def test_data_io_does_not_use_an_executor(
-    native, uring_context, no_executor, tmp_path,
+async def test_positional_io_without_loop_executor(
+    context, no_executor, tmp_path,
 ):
-    assert isinstance(uring_context.context, native.Context)
     with open(tmp_path / "data", "w+b") as raw:
-        afp = AIOFile.from_fp(raw, context=uring_context)
-        payload = b"native io_uring data I/O"
+        raw.seek(3)
+        afp = AIOFile.from_fp(raw, context=context)
+        payload = b"data\r\n"
         assert await afp.write_bytes(payload) == len(payload)
+        assert raw.tell() == 3
         assert await afp.read_bytes(len(payload)) == payload
+        assert raw.tell() == 3
         await afp.fsync()
 
 
