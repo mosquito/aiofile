@@ -264,25 +264,21 @@ class BinaryFileWrapper(FileIOWrapperBase):
             await self._initialize_append_offset()
             offset = self._offset
             with io.BytesIO() as fp:
-                while True:
-                    chunk = await self.__read(self._READLINE_CHUNK_SIZE)
+                while size < 0 or fp.tell() < size:
+                    length = self._READLINE_CHUNK_SIZE
+                    if size >= 0:
+                        length = min(length, size - fp.tell())
+                    chunk = await self.__read(length)
+                    if not chunk:
+                        break
+                    fp.write(chunk)
+                    if newline in chunk:
+                        break
 
-                    if chunk:
-                        if newline not in chunk:
-                            fp.write(chunk)
-                            continue
-
-                        fp.write(chunk)
-
-                    if 0 < size <= fp.tell():
-                        fp.seek(size)
-                        fp.truncate(size)
-                        return fp.getvalue()
-
-                    fp.seek(0)
-                    line = fp.readline()
-                    self._offset = offset + fp.tell()
-                    return line
+                fp.seek(0)
+                line = fp.readline()
+                self._offset = offset + fp.tell()
+                return line
 
 
 class TextFileWrapper(FileIOWrapperBase):
@@ -334,27 +330,31 @@ class TextFileWrapper(FileIOWrapperBase):
             await self._initialize_append_offset()
             offset = self._offset
             with io.StringIO() as fp:
-                while True:
-                    chunk = await self.__read(self._READLINE_CHUNK_SIZE)
-
-                    if chunk:
-                        if newline not in chunk:
-                            fp.write(chunk)
-                            continue
-
-                        fp.write(chunk)
-
-                    if 0 < size <= fp.tell():
-                        fp.seek(size)
-                        fp.truncate(size)
-                        return fp.getvalue()
-
-                    fp.seek(0)
-                    line = fp.readline()
-                    self._offset = offset + len(
-                        line.encode(encoding=self.encoding),
+                while size < 0 or fp.tell() < size:
+                    length = self._READLINE_CHUNK_SIZE
+                    if size >= 0:
+                        length = min(length, size - fp.tell())
+                    nbytes, chunk = await unicode_reader(
+                        self.file, length, offset, self.encoding,
                     )
-                    return line
+                    # A byte order mark can decode to an empty string.
+                    if not nbytes:
+                        break
+                    offset += nbytes
+                    fp.write(chunk)
+                    if newline in chunk:
+                        break
+
+                fp.seek(0)
+                line = fp.readline(size)
+                extra = fp.read()
+                if extra:
+                    # Re-encoding the unread suffix may add a new BOM.
+                    offset -= len(extra.encode(self.encoding)) - len(
+                        "".encode(self.encoding)
+                    )
+                self._offset = offset
+                return line
 
 
 def async_open(
