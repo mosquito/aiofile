@@ -9,12 +9,27 @@ from typing import Any, Generator, Generic, Optional, Tuple, TypeVar, Union
 from .aio import AIOFile, FileIOType
 
 
+_UTF8 = ("utf-8", "UTF-8", "utf8", "UTF8")
+
 ENCODING_MAP = MappingProxyType({
     "utf-8": 4,
     "utf-16": 8,
     "UTF-8": 4,
     "UTF-16": 8,
 })
+
+
+def _decode_utf8(data: memoryview, size: int) -> tuple[int, str]:
+    end = min(size, len(data))
+    if 0 < end < len(data) and data[end - 1] >= 0x80:
+        # Complete the last character without consuming the next one.
+        start = end - 1
+        while start and end - start < 4 and data[start] & 0xC0 == 0x80:
+            start -= 1
+        lead = data[start]
+        width = 4 if lead >= 0xF0 else 3 if lead >= 0xE0 else 2
+        end = min(len(data), max(end, start + width))
+    return end, str(data[:end], "utf-8")
 
 
 async def unicode_reader(
@@ -24,6 +39,11 @@ async def unicode_reader(
     if chunk_size < 0:
         chunk_bytes = await afp.read_bytes(-1, offset)
         return len(chunk_bytes), chunk_bytes.decode(encoding=encoding)
+
+    if encoding in _UTF8 and chunk_size > 0:
+        # A UTF-8 character can need up to three more bytes.
+        data = await afp.read_bytes(chunk_size + 3, offset)
+        return _decode_utf8(memoryview(data), chunk_size)
 
     last_error = None
     for retry in range(ENCODING_MAP.get(encoding, 4)):
@@ -109,44 +129,86 @@ class LineReader(collections.abc.AsyncIterable):
         self, aio_file: AIOFile, offset: int = 0,
         chunk_size: int = CHUNK_SIZE, line_sep: str = "\n",
     ):
-        self.__reader = Reader(aio_file, chunk_size=chunk_size, offset=offset)
-
-        self._buffer: Any = (
-            io.BytesIO() if aio_file.mode.binary else io.StringIO()
-        )
-
+        self._file = aio_file
+        self._binary = aio_file.mode.binary
+        self._lock = asyncio.Lock()
+        line_sep = line_sep or "\n"
+        self._offset = int(offset)
+        self._chunk_size = int(chunk_size)
+        self._buffer = io.BytesIO()
+        self._parts: list[bytes] = []
+        self._reader = None
         self.linesep: Any = (
-            aio_file.encode_bytes(line_sep)
-            if aio_file.mode.binary
-            else line_sep
+            aio_file.encode_bytes(line_sep) if self._binary else line_sep
         )
+        if line_sep != "\n" or (
+            not self._binary and aio_file.encoding not in _UTF8
+        ):
+            self._reader = Reader(
+                aio_file, chunk_size=chunk_size, offset=offset,
+            )
+            self._tail: Any = self.linesep[:0]
+
+    async def _readline_bytes(self) -> bytes:
+        line = self._buffer.readline()
+        if line.endswith(b"\n"):
+            return line
+
+        async with self._lock:
+            # Another reader can fill the buffer while we wait for the lock.
+            if not line:
+                line = self._buffer.readline()
+            while not line.endswith(b"\n"):
+                if line:
+                    self._parts.append(line)
+                data = await self._file.read_bytes(
+                    self._chunk_size, self._offset,
+                )
+                if not data:
+                    line = b""
+                    break
+                self._offset += len(data)
+                self._buffer = io.BytesIO(data)
+                line = self._buffer.readline()
+
+            if not self._parts:
+                return line
+            self._parts.append(line)
+            result = b"".join(self._parts)
+            self._parts.clear()
+            return result
 
     async def readline(self) -> Union[str, bytes]:
-        while True:
-            line = self._buffer.readline()
-            if line and line.endswith(self.linesep):
-                return line
+        if self._reader is not None:
+            async with self._lock:
+                return await self._read_with_separator(self._reader)
 
-            buffer_remainder = line + self._buffer.read()
-            self._buffer.truncate(0)
-            self._buffer.seek(0)
+        line = await self._readline_bytes()
+        return line if self._binary else line.decode()
 
-            # No line in buffer, read more data
-            chunk = await self.__reader.read_chunk()
+    async def _read_with_separator(self, reader: Reader) -> Union[str, bytes]:
+        parts = []
+        empty = self.linesep[:0]
+        keep = max(0, len(self.linesep) - 1)
+        while (index := self._tail.find(self.linesep)) < 0:
+            # Keep a possible separator prefix for the next chunk.
+            split = max(0, len(self._tail) - keep)
+            chunk = await reader.read_chunk()
             if not chunk:
-                # No more data, return any remaining content in the buffer
-                return buffer_remainder
-            # Write remaining + new data back to buffer for next iteration
-            self._buffer.write(buffer_remainder)
-            self._buffer.write(chunk)
-            self._buffer.seek(0)
+                parts.append(self._tail)
+                self._tail = empty
+                return empty.join(parts)
+            parts.append(self._tail[:split])
+            self._tail = self._tail[split:] + chunk
+        end = index + len(self.linesep)
+        parts.append(self._tail[:end])
+        self._tail = self._tail[end:]
+        return empty.join(parts)
 
     async def __anext__(self) -> Union[bytes, str]:
         line = await self.readline()
 
         if not line:
-            # We are finished, close the buffer and raise StopAsyncIteration
-            self._buffer.close()
             raise StopAsyncIteration(line)
 
         return line
@@ -156,12 +218,13 @@ class LineReader(collections.abc.AsyncIterable):
 
 
 class FileIOWrapperBase(ABC):
-    _READLINE_CHUNK_SIZE = 4192
+    _READLINE_CHUNK_SIZE = LineReader.CHUNK_SIZE
 
     def __init__(self, afp: AIOFile, *, offset: int = 0):
         self._offset = offset
         self._lock = asyncio.Lock()
         self.file = afp
+        self._lines: LineReader | None = None
         self._append_offset_initialized = not self.file.mode.appending
 
     async def _initialize_append_offset(self) -> None:
@@ -199,7 +262,18 @@ class FileIOWrapperBase(ABC):
     ) -> Union[str, bytes]:
         raise NotImplementedError
 
+    async def _readline_bytes(self) -> bytes:
+        reader = self._lines or LineReader(
+            self.file, self._offset, self._READLINE_CHUNK_SIZE,
+        )
+        # Discard partial data if the read fails or the caller cancels it.
+        self._lines = None
+        line = await reader._readline_bytes()
+        self._lines = reader
+        return line
+
     def seek(self, offset: int) -> None:
+        self._lines = None
         self._offset = offset
         self._append_offset_initialized = True
 
@@ -217,6 +291,7 @@ class FileIOWrapperBase(ABC):
             await self.file.fdsync()
 
     async def close(self) -> None:
+        self._lines = None
         await self.file.close()
 
     def __await__(self) -> Generator[None, None, "FileIOWrapperBase"]:
@@ -249,11 +324,13 @@ class BinaryFileWrapper(FileIOWrapperBase):
 
     async def read(self, length: int = -1) -> bytes:
         async with self._lock:
+            self._lines = None
             return await self.__read(length)
 
     async def write(self, data: bytes) -> int:
         async with self._lock:
             await self._initialize_append_offset()
+            self._lines = None
             operation = self.file.write_bytes(data, self._offset)
             self._offset += len(data)
         await operation
@@ -262,6 +339,11 @@ class BinaryFileWrapper(FileIOWrapperBase):
     async def readline(self, size: int = -1, newline: bytes = b"\n") -> bytes:
         async with self._lock:
             await self._initialize_append_offset()
+            if size < 0 and newline == b"\n":
+                line = await self._readline_bytes()
+                self._offset += len(line)
+                return line
+            self._lines = None
             offset = self._offset
             with io.BytesIO() as fp:
                 while size < 0 or fp.tell() < size:
@@ -291,8 +373,33 @@ class TextFileWrapper(FileIOWrapperBase):
     async def __read(self, length: int) -> str:
         await self._initialize_append_offset()
         offset = self._offset
+        if length < 0:
+            data = await self.file.read_bytes(-1, offset)
+            text = data.decode(self.encoding)
+            self._offset += len(data)
+            return text
+
+        if self.encoding in _UTF8:
+            remaining = length
+            parts = []
+            while remaining:
+                size = min(length, 4 * remaining)
+                data = await self.file.read_bytes(size + 3, offset)
+                if not data:
+                    break
+                view = memoryview(data)
+                while remaining and size > 0 and view:
+                    used, part = _decode_utf8(view, min(remaining, size))
+                    parts.append(part)
+                    remaining -= len(part)
+                    offset += used
+                    size -= used
+                    view = view[used:]
+            self._offset = offset
+            return "".join(parts)
+
         chunk = ""
-        while length < 0 or length > len(chunk):
+        while length > len(chunk):
             part_offset, part = await unicode_reader(
                 self.file, length, offset, self.encoding,
             )
@@ -313,12 +420,14 @@ class TextFileWrapper(FileIOWrapperBase):
 
     async def read(self, length: int = -1) -> str:
         async with self._lock:
+            self._lines = None
             return await self.__read(length)
 
     async def write(self, data: str) -> int:
         async with self._lock:
             await self._initialize_append_offset()
             data_bytes = data.encode(self.encoding)
+            self._lines = None
             operation = self.file.write_bytes(data_bytes, self._offset)
             self._offset += len(data_bytes)
 
@@ -328,6 +437,16 @@ class TextFileWrapper(FileIOWrapperBase):
     async def readline(self, size: int = -1, newline: str = "\n") -> str:
         async with self._lock:
             await self._initialize_append_offset()
+            if size < 0 and newline == "\n" and self.encoding in _UTF8:
+                raw = await self._readline_bytes()
+                try:
+                    line = raw.decode()
+                except UnicodeDecodeError:
+                    self._lines = None
+                    raise
+                self._offset += len(raw)
+                return line
+            self._lines = None
             offset = self._offset
             with io.StringIO() as fp:
                 while size < 0 or fp.tell() < size:

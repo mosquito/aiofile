@@ -390,6 +390,10 @@ asyncio.run(main())
 
 To read a file line by line, prefer `LineReader` over `async_open`.
 
+For binary and UTF-8 files, `async_open` keeps unread data between calls to
+`readline()` with the default arguments. If another writer changes the file,
+use `fp.seek(fp.tell())` to discard the buffered data.
+
 ## More examples
 
 ### Async CSV Dict Reader
