@@ -576,6 +576,31 @@ async def test_async_open_readline(aio_file_maker, async_open, temp_file):
             assert await afp.readline() == fp.readline()
 
 
+@pytest.mark.parametrize("mode", ["r", "rb"])
+@pytest.mark.parametrize("size", [0, 1, 8])
+async def test_readline_size(async_open, temp_file, mode, size):
+    Path(temp_file).write_bytes("éabc\nsecond\n".encode("utf-8"))
+    encoding = "utf-8" if mode == "r" else None
+    async with async_open(temp_file, mode) as afp:
+        with open(temp_file, mode, encoding=encoding) as fp:
+            assert await afp.readline(size) == fp.readline(size)
+            assert afp.tell() == fp.tell()
+            assert await afp.read() == fp.read()
+
+
+@pytest.mark.parametrize("encoding", ["utf-8-sig", "utf-16"])
+async def test_readline_size_bom(async_open, temp_file, encoding):
+    Path(temp_file).write_bytes("é中🌍\nsecond\n".encode(encoding))
+    async with async_open(temp_file, "r", encoding=encoding) as afp:
+        with open(temp_file, encoding=encoding) as fp:
+            assert await afp.readline(0) == ""
+            assert afp.tell() == 0
+            for size in (1, 1, 8, 1):
+                assert await afp.readline(size) == fp.readline(size)
+                assert afp.tell() == fp.tell()
+            assert await afp.read() == fp.read()
+
+
 async def test_async_open_fp(async_open, tmp_path: Path):
     data = "Hello\nworld\n"
 
