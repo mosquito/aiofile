@@ -61,16 +61,25 @@ All code examples require Python 3.11+.
 This helper mimics Python's file-like objects, returning an object with
 equivalent asynchronous methods.
 
+In text mode, `async_open` and `AIOFile` accept `errors` and `newline`.
+The default error handler is `"strict"`. Use `errors="replace"` to replace
+invalid input or `errors="ignore"` to skip it.
+
+* The default `newline="\n"` keeps the previous behavior.
+* With `newline=None`, reads convert CR, LF and CRLF to LF. Writes convert
+  LF to the system line separator.
+* With `newline=""`, reads recognize all three line endings and keep them.
+  Writes keep the original text.
+* With `newline="\r"` or `newline="\r\n"`, reads use the specified line
+  ending. Writes convert LF to that line ending.
+
 Supported methods:
 
 * `async def read(length=-1)` — reads a chunk from the file; `-1` reads to the end.
 * `async def write(data)` — writes a chunk to the file.
 * `def seek(offset)` — sets the file pointer position.
 * `def tell()` — returns the current file pointer position.
-* `async def readline(size=-1, newline="\n")` — reads until a newline or EOF.
-  Since version 3.7.0, `__aiter__` returns a `LineReader`.
-  This method is suboptimal for small lines because it does not reuse the read buffer —
-  prefer `LineReader` when reading line by line.
+* `async def readline(size=-1)` reads to the next line ending or EOF.
 * `def __aiter__() -> LineReader` — iterator over lines.
 * `def iter_chunked(chunk_size: int = 32768) -> Reader` — iterator over chunks.
 * `.file` — the underlying `AIOFile` object.
@@ -390,6 +399,10 @@ asyncio.run(main())
 
 To read a file line by line, prefer `LineReader` over `async_open`.
 
+For binary and UTF-8 files, `async_open` keeps unread data between calls to
+`readline()` with the default arguments. If another writer changes the file,
+use `fp.seek(fp.tell())` to discard the buffered data.
+
 ## More examples
 
 ### Async CSV Dict Reader
@@ -517,14 +530,14 @@ The column headings give the maximum number of concurrent requests.
 
 | Participant | GIL, 1 | GIL, 8 | Free-threaded, 1 | Free-threaded, 8 |
 |---|---:|---:|---:|---:|
-| stdlib (buffered) | 0.078 / 0.155 | 0.576 / 1.267 | 0.070 / 0.138 | 0.121 / 0.217 |
-| stdlib (O_DIRECT) | 0.168 / 0.322 | 0.624 / 1.800 | 0.171 / 0.399 | 0.225 / 0.651 |
-| aiofile (linux_uring) | 0.022 / 0.043 | 0.047 / 0.094 | 0.018 / 0.034 | 0.044 / 0.082 |
-| aiofile (linux_aio) | 0.010 / 0.012 | 0.049 / 0.086 | 0.011 / 0.014 | 0.052 / 0.090 |
-| aiofile (thread_aio) | 0.053 / 0.102 | 0.255 / 0.463 | 0.045 / 0.093 | 0.104 / 0.175 |
-| aiofile (python_aio) | 0.136 / 0.247 | 0.529 / 0.983 | 0.071 / 0.174 | 0.135 / 0.276 |
-| aiofiles | 0.079 / 0.170 | 0.845 / 2.330 | 0.069 / 0.128 | 0.585 / 1.130 |
-| aiomisc.io | 0.108 / 0.141 | 0.989 / 1.644 | 0.075 / 0.162 | 0.578 / 1.277 |
+| stdlib (buffered) | 0.087 / 0.141 | 0.517 / 1.320 | 0.075 / 0.203 | 0.108 / 0.275 |
+| stdlib (O_DIRECT) | 0.141 / 0.242 | 0.852 / 1.956 | 0.119 / 0.217 | 0.174 / 0.501 |
+| aiofile (linux_uring) | 0.022 / 0.033 | 0.051 / 0.106 | 0.017 / 0.033 | 0.060 / 0.126 |
+| aiofile (linux_aio) | 0.008 / 0.010 | 0.037 / 0.062 | 0.008 / 0.016 | 0.036 / 0.057 |
+| aiofile (thread_aio) | 0.058 / 0.142 | 0.339 / 0.656 | 0.037 / 0.076 | 0.104 / 0.229 |
+| aiofile (python_aio) | 0.125 / 0.206 | 0.514 / 0.991 | 0.070 / 0.142 | 0.128 / 0.444 |
+| aiofiles | 0.090 / 0.148 | 0.957 / 1.429 | 0.044 / 0.081 | 0.348 / 0.779 |
+| aiomisc.io | 0.069 / 0.149 | 0.724 / 1.486 | 0.050 / 0.084 | 0.475 / 0.978 |
 
 ### CPython 3.14.10 with the GIL
 
