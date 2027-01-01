@@ -36,6 +36,29 @@ async def test_utf8_boundaries(async_open, tmp_path):
         assert fp.tell() == len("aé中".encode())
 
 
+async def test_utf16_read_position(async_open, tmp_path):
+    path = tmp_path / "utf16"
+    text = "A中BC\U00010400"
+    path.write_bytes(text.encode("utf-16-le"))
+    async with async_open(path, encoding="utf-16-le") as fp:
+        assert await fp.read(3) == text[:3]
+        assert fp.tell() == 6
+        assert await fp.iter_chunked(-1).read_chunk() == text[3:]
+        assert fp.tell() == 6
+        assert await fp.read(10) == text[3:]
+        assert fp.tell() == path.stat().st_size
+
+
+async def test_truncated_utf16(async_open, tmp_path):
+    path = tmp_path / "truncated"
+    path.write_bytes(b"A\x00\x3d\xd8")
+    async with async_open(path, encoding="utf-16-le") as fp:
+        assert await fp.read(1) == "A"
+        with pytest.raises(UnicodeDecodeError):
+            await fp.read(1)
+        assert fp.tell() == 2
+
+
 @pytest.mark.parametrize("mode", ["r", "rb"])
 async def test_readline_buffer(async_open, tmp_path, mode, monkeypatch):
     path = tmp_path / "lines"
@@ -52,6 +75,8 @@ async def test_readline_buffer(async_open, tmp_path, mode, monkeypatch):
         assert read.await_count == 1
         assert await fp.readline() == lines[2]
         assert not await fp.readline()
+        assert not await fp.readline(1)
+        assert fp.tell() == path.stat().st_size
         fp.seek(0)
         assert await fp.readline() == lines[0]
         assert await fp.read(1) == lines[1][:1]
