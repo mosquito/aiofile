@@ -61,16 +61,25 @@ All code examples require Python 3.11+.
 This helper mimics Python's file-like objects, returning an object with
 equivalent asynchronous methods.
 
+In text mode, `async_open` and `AIOFile` accept `errors` and `newline`.
+The default error handler is `"strict"`. Use `errors="replace"` to replace
+invalid input or `errors="ignore"` to skip it.
+
+* The default `newline="\n"` keeps the previous behavior.
+* With `newline=None`, reads convert CR, LF and CRLF to LF. Writes convert
+  LF to the system line separator.
+* With `newline=""`, reads recognize all three line endings and keep them.
+  Writes keep the original text.
+* With `newline="\r"` or `newline="\r\n"`, reads use the specified line
+  ending. Writes convert LF to that line ending.
+
 Supported methods:
 
 * `async def read(length=-1)` — reads a chunk from the file; `-1` reads to the end.
 * `async def write(data)` — writes a chunk to the file.
 * `def seek(offset)` — sets the file pointer position.
 * `def tell()` — returns the current file pointer position.
-* `async def readline(size=-1, newline="\n")` — reads until a newline or EOF.
-  Since version 3.7.0, `__aiter__` returns a `LineReader`.
-  This method is suboptimal for small lines because it does not reuse the read buffer —
-  prefer `LineReader` when reading line by line.
+* `async def readline(size=-1)` reads to the next line ending or EOF.
 * `def __aiter__() -> LineReader` — iterator over lines.
 * `def iter_chunked(chunk_size: int = 32768) -> Reader` — iterator over chunks.
 * `.file` — the underlying `AIOFile` object.

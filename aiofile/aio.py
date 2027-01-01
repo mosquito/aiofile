@@ -1,4 +1,5 @@
 import asyncio
+import codecs
 import errno
 import os
 import stat
@@ -8,6 +9,7 @@ from concurrent.futures import Executor
 from functools import wraps
 from os import strerror
 from pathlib import Path
+from types import EllipsisType
 from typing import (
     Any, Awaitable, BinaryIO, Dict, Generator, Optional,
     TextIO, Union,
@@ -124,7 +126,19 @@ class AIOFile:
         mode: str = "r", encoding: str = "utf-8",
         context: Optional[AsyncioContextBase] = None,
         executor: Optional[Executor] = None,
+        *, errors: str | None = None,
+        newline: str | None | EllipsisType = ...,
     ):
+        if "b" in mode and (errors is not None or newline not in (..., None)):
+            raise ValueError("Binary mode does not support errors or newline")
+        if newline is ...:
+            newline = "\n"
+        if newline not in (None, "", "\n", "\r", "\r\n"):
+            raise ValueError(f"Invalid newline: {newline!r}")
+        if errors is not None:
+            codecs.lookup_error(errors)
+        self.errors = errors or "strict"
+        self.newline = newline
         self.__context = context or get_default_context()
         if executor is not None:
             warnings.warn(
@@ -334,10 +348,16 @@ class AIOFile:
         return await self.write_bytes(bytes_data, offset)
 
     def encode_bytes(self, data: str) -> bytes:
-        return data.encode(self._encoding)
+        newline = os.linesep if self.newline is None else self.newline
+        if newline and newline != "\n":
+            data = data.replace("\n", newline)
+        return data.encode(self._encoding, self.errors)
 
     def decode_bytes(self, data: bytes) -> str:
-        return data.decode(self._encoding)
+        text = data.decode(self._encoding, self.errors)
+        if self.newline is None:
+            return text.replace("\r\n", "\n").replace("\r", "\n")
+        return text
 
     async def write_bytes(self, data: bytes, offset: int = 0) -> int:
         data_size = len(data)

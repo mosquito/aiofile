@@ -1,4 +1,5 @@
 import asyncio
+import codecs
 import collections.abc
 import io
 from abc import ABC, abstractmethod
@@ -61,8 +62,83 @@ async def unicode_reader(
     return chunk_size, chunk
 
 
+class _TextReader:
+    """Keep byte positions when decoding changes the length of the text."""
+
+    def __init__(self, file: AIOFile, offset: int, chunk_size: int):
+        self.file = file
+        self.offset = self._end = offset
+        self._size = chunk_size
+        self._decoder = codecs.getincrementaldecoder(file.encoding)(file.errors)
+        self._chars: collections.abc.Iterator[tuple[str, int]] = iter(())
+        self._pending: tuple[str, int] | None = None
+
+    def _decode(self, data: bytes) -> collections.abc.Iterator[tuple[str, int]]:
+        if not data:
+            for char in self._decoder.decode(b"", final=True):
+                yield char, self._end
+            return
+        if data.isascii() and self.file.encoding in _UTF8 and not (
+            self._decoder.getstate()[0]
+        ):
+            for char in data.decode():
+                self._end += 1
+                yield char, self._end
+            return
+        for index in range(len(data)):
+            self._end += 1
+            for char in self._decoder.decode(data[index:index + 1]):
+                yield char, self._end
+
+    async def read(
+        self, size: int = -1, sep: str | None = None, *, chunk: bool = False,
+    ) -> str:
+        result: list[str] = []
+        start = self.offset
+        eof = False
+        while size < 0 or len(result) < size:
+            item = self._pending or next(self._chars, None)
+            self._pending = None
+            if item is None and not eof:
+                data = await self.file.read_bytes(self._size, self._end)
+                eof = not data
+                self._chars = self._decode(data)
+                continue
+            if item is None:
+                self.offset = self._end
+                break
+            char, end = item
+            if char == "\r" and (self.file.newline is None or sep == ""):
+                if self.file.newline is None or size != len(result) + 1:
+                    following = next(self._chars, None)
+                    while following is None and not eof:
+                        data = await self.file.read_bytes(self._size, self._end)
+                        eof = not data
+                        self._chars = self._decode(data)
+                        following = next(self._chars, None)
+                    if following and following[0] == "\n":
+                        if self.file.newline is not None:
+                            result.append("\r")
+                        char, end = following
+                    else:
+                        self._pending = following
+                if self.file.newline is None:
+                    char = "\n"
+            result.append(char)
+            self.offset = end
+            if sep == "" and char in "\r\n":
+                break
+            if sep and char == sep[-1] and "".join(result[-len(sep):]) == sep:
+                break
+            if chunk and self._size > 0 and end - start >= self._size:
+                break
+        return "".join(result)
+
+
 class Reader(collections.abc.AsyncIterable):
-    __slots__ = "_chunk_size", "__offset", "file", "__lock", "encoding"
+    __slots__ = (
+        "_chunk_size", "__offset", "file", "__lock", "encoding", "_text",
+    )
 
     CHUNK_SIZE = 32 * 1024
 
@@ -77,9 +153,16 @@ class Reader(collections.abc.AsyncIterable):
         self._chunk_size = int(chunk_size)
         self.file = aio_file
         self.encoding = self.file.encoding
+        self._text = None
+        if not aio_file.mode.binary and (
+            aio_file.errors != "strict" or aio_file.newline is None
+        ):
+            self._text = _TextReader(aio_file, self.__offset, self._chunk_size)
 
     async def read_chunk(self) -> Union[str, bytes]:
         async with self.__lock:
+            if self._text is not None:
+                return await self._text.read(chunk=True)
             if self.file.mode.binary:
                 chunk = await self.file.read_bytes(
                     self._chunk_size, self.__offset,
@@ -127,12 +210,13 @@ class LineReader(collections.abc.AsyncIterable):
 
     def __init__(
         self, aio_file: AIOFile, offset: int = 0,
-        chunk_size: int = CHUNK_SIZE, line_sep: str = "\n",
+        chunk_size: int = CHUNK_SIZE, line_sep: str | None = None,
     ):
         self._file = aio_file
         self._binary = aio_file.mode.binary
         self._lock = asyncio.Lock()
-        line_sep = line_sep or "\n"
+        if line_sep is None:
+            line_sep = "\n" if self._binary else aio_file.newline or ""
         self._offset = int(offset)
         self._chunk_size = int(chunk_size)
         self._buffer = io.BytesIO()
@@ -141,7 +225,12 @@ class LineReader(collections.abc.AsyncIterable):
         self.linesep: Any = (
             aio_file.encode_bytes(line_sep) if self._binary else line_sep
         )
-        if line_sep != "\n" or (
+        self._text = None
+        if not self._binary and (
+            aio_file.newline != "\n" or aio_file.errors != "strict"
+        ):
+            self._text = _TextReader(aio_file, offset, chunk_size)
+        elif line_sep != "\n" or (
             not self._binary and aio_file.encoding not in _UTF8
         ):
             self._reader = Reader(
@@ -179,6 +268,9 @@ class LineReader(collections.abc.AsyncIterable):
             return result
 
     async def readline(self) -> Union[str, bytes]:
+        if self._text is not None:
+            async with self._lock:
+                return await self._text.read(sep=self.linesep)
         if self._reader is not None:
             async with self._lock:
                 return await self._read_with_separator(self._reader)
@@ -369,15 +461,34 @@ class TextFileWrapper(FileIOWrapperBase):
             raise ValueError("Expected file in text mode")
         super().__init__(afp)
         self.encoding = self.file.encoding
+        self.errors = afp.errors
+        self._text: _TextReader | None = None
+
+    async def _read_text(self, size: int, sep: str | None = None) -> str:
+        reader = self._text or _TextReader(
+            self.file, self._offset, self._READLINE_CHUNK_SIZE,
+        )
+        self._text = None
+        text = await reader.read(size, sep)
+        self._offset = reader.offset
+        self._text = reader
+        return text
+
+    def seek(self, offset: int) -> None:
+        self._text = None
+        super().seek(offset)
 
     async def __read(self, length: int) -> str:
         await self._initialize_append_offset()
         offset = self._offset
-        if length < 0:
+        if length < 0 and self._text is None:
             data = await self.file.read_bytes(-1, offset)
-            text = data.decode(self.encoding)
+            text = self.file.decode_bytes(data)
             self._offset += len(data)
             return text
+
+        if self._text or self.errors != "strict" or self.file.newline is None:
+            return await self._read_text(length)
 
         if self.encoding in _UTF8:
             remaining = length
@@ -426,7 +537,8 @@ class TextFileWrapper(FileIOWrapperBase):
     async def write(self, data: str) -> int:
         async with self._lock:
             await self._initialize_append_offset()
-            data_bytes = data.encode(self.encoding)
+            data_bytes = self.file.encode_bytes(data)
+            self._text = None
             self._lines = None
             operation = self.file.write_bytes(data_bytes, self._offset)
             self._offset += len(data_bytes)
@@ -434,10 +546,20 @@ class TextFileWrapper(FileIOWrapperBase):
         await operation
         return len(data_bytes)
 
-    async def readline(self, size: int = -1, newline: str = "\n") -> str:
+    async def readline(
+        self, size: int = -1, newline: str | None = None,
+    ) -> str:
         async with self._lock:
             await self._initialize_append_offset()
-            if size < 0 and newline == "\n" and self.encoding in _UTF8:
+            if newline is None:
+                newline = self.file.newline or ""
+            if (
+                self._text or self.errors != "strict"
+                or newline != "\n" or self.file.newline is None
+            ):
+                self._lines = None
+                return await self._read_text(size, newline)
+            if size < 0 and self.encoding in _UTF8:
                 raw = await self._readline_bytes()
                 try:
                     line = raw.decode()
